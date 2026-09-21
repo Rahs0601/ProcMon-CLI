@@ -3,14 +3,16 @@ name = "procmon-cli"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "click>=8.2.1",
     "psutil>=7.0.0",
     "psycopg2-binary>=2.9.10",
     "rich>=14.0.0",
     "python-dotenv>=1.0.0",
-    "pynvml>=11.5.0"
+    # NVIDIA only: Apple Silicon (macOS arm64) has no NVML/NVIDIA driver,
+    # so pynvml is skipped there and the Apple ioreg backend is used instead.
+    "pynvml>=11.5.0; sys_platform != 'darwin'",
 ]
 
 [project.optional-dependencies]

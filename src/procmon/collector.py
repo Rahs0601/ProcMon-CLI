@@ -1,16 +1,22 @@
 
 import psutil
 import time
-from psycopg2 import Error
-from .db import get_db_connection
+from .db import get_db_connection, adapt_query, DB_ERRORS
+from .gpu import collect_gpu_rows_for_db, has_gpu, HAS_NVML
 import os
 import tempfile
 
-try:
-    from pynvml import nvmlInit, nvmlDeviceGetCount, nvmlDeviceGetHandleByIndex, nvmlDeviceGetName, nvmlDeviceGetUtilizationRates, nvmlDeviceGetTemperature, NVML_TEMPERATURE_GPU, nvmlDeviceGetFanSpeed, nvmlDeviceGetPowerUsage, NVMLError, nvmlShutdown
-    HAS_NVML = True
-except ImportError:
-    HAS_NVML = False
+# HAS_NVML is re-exported from .gpu for backward compatibility.
+
+INSERT_PROCESSES = (
+    "INSERT INTO processes (time, pid, name, cpu_percent, memory_percent) "
+    "VALUES (NOW(), %s, %s, %s, %s)"
+)
+INSERT_GPU = (
+    "INSERT INTO gpu_usage (time, gpu_index, gpu_name, utilization_gpu, "
+    "utilization_memory, temperature_gpu, fan_speed, power_usage) "
+    "VALUES (NOW(), %s, %s, %s, %s, %s, %s, %s)"
+)
 
 PID_FILE = os.path.join(tempfile.gettempdir(), "procmon_collector.pid")
 
@@ -55,26 +61,31 @@ def collect_data():
 
     try:
         cur = conn.cursor()
+        # Warm up cpu_percent counters (first call always returns 0.0,
+        # notably on macOS). The first loop iteration then yields real data.
+        psutil.cpu_percent(interval=None)
+        for proc in psutil.process_iter(['pid', 'name']):
+            try:
+                proc.cpu_percent(interval=None)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
         while True:
             processes_data = []
             for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
                 try:
                     pid = proc.info['pid']
                     name = proc.info['name']
-                    cpu_percent = proc.info['cpu_percent']
-                    memory_percent = proc.info['memory_percent']
+                    cpu_percent = proc.info['cpu_percent'] or 0.0
+                    memory_percent = proc.info['memory_percent'] or 0.0
                     processes_data.append((pid, name, cpu_percent, memory_percent))
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     pass
             
             if processes_data:
                 try:
-                    cur.executemany(
-                        "INSERT INTO processes (time, pid, name, cpu_percent, memory_percent) VALUES (NOW(), %s, %s, %s, %s)",
-                        processes_data
-                    )
+                    cur.executemany(adapt_query(INSERT_PROCESSES, conn), processes_data)
                     conn.commit()
-                except Error as e:
+                except DB_ERRORS as e:
                     print(f"Database error during insertion: {e}")
                     conn.rollback()
                     # Attempt to reconnect if there's a database error during insertion
@@ -84,16 +95,13 @@ def collect_data():
                         break # Exit if reconnection fails
                     cur = conn.cursor() # Get new cursor from new connection
 
-            if HAS_NVML:
+            if has_gpu():
                 gpu_data = collect_gpu_data()
                 if gpu_data:
                     try:
-                        cur.executemany(
-                            "INSERT INTO gpu_usage (time, gpu_index, gpu_name, utilization_gpu, utilization_memory, temperature_gpu, fan_speed, power_usage) VALUES (NOW(), %s, %s, %s, %s, %s, %s, %s)",
-                            gpu_data
-                        )
+                        cur.executemany(adapt_query(INSERT_GPU, conn), gpu_data)
                         conn.commit()
-                    except Error as e:
+                    except DB_ERRORS as e:
                         print(f"Database error during GPU data insertion: {e}")
                         conn.rollback()
                         conn.close()
@@ -114,35 +122,16 @@ def collect_data():
         delete_pid_file()
 
 def collect_gpu_data():
-    gpu_metrics = []
-    try:
-        nvmlInit()
-        device_count = nvmlDeviceGetCount()
-        for i in range(device_count):
-            handle = nvmlDeviceGetHandleByIndex(i)
-            gpu_name = nvmlDeviceGetName(handle)
-            utilization = nvmlDeviceGetUtilizationRates(handle)
-            temperature = nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)
-            fan_speed = nvmlDeviceGetFanSpeed(handle)
-            power_usage = nvmlDeviceGetPowerUsage(handle) / 1000 # Convert mW to W
+    """Collect GPU rows via the autodetected backend (NVIDIA / Apple / none).
 
-            gpu_metrics.append((
-                i,
-                gpu_name,
-                utilization.gpu,
-                utilization.memory,
-                temperature,
-                fan_speed,
-                power_usage
-            ))
-    except NVMLError as error:
-        print(f"NVML Error: {error}")
-    finally:
-        try:
-            nvmlShutdown()
-        except NVMLError as error:
-            print(f"NVML Shutdown Error: {error}")
-    return gpu_metrics
+    Returns a list of tuples matching the ``gpu_usage`` INSERT schema.
+    Never raises -- returns [] when no GPU is available.
+    """
+    try:
+        return collect_gpu_rows_for_db()
+    except Exception as error:
+        print(f"GPU collection error: {error}")
+        return []
 
 if __name__ == "__main__":
     collect_data()

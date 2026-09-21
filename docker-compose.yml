@@ -1,9 +1,10 @@
-
-version: '3'
 services:
   timescaledb:
-    image: timescale/timescaledb:latest-pg17
+    # Pinned multi-arch build (amd64 + arm64), so Apple Silicon pulls a
+    # native ARM image instead of emulating x86 via Rosetta/QEMU.
+    image: timescale/timescaledb:2.17.2-pg17
     container_name: procmon-db
+    restart: unless-stopped
     ports:
       - "5432:5432"
     environment:
@@ -12,3 +13,9 @@ services:
       - POSTGRES_DB=procmon
     volumes:
       - ./data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U procmon -d procmon"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

@@ -6,7 +6,9 @@ from rich.table import Table
 import psutil
 import time
 from .db import setup_database
-from .collector import read_pid_file, delete_pid_file, HAS_NVML
+from .collector import read_pid_file, delete_pid_file
+from .gpu import detect_gpu_backend, get_gpu_devices, get_gpu_summary
+from .platform_info import get_platform_info
 from .history import query_history
 import os
 import signal
@@ -58,25 +60,17 @@ def live():
         )
 
         gpu_rows = 0
-        if HAS_NVML:
-            from pynvml import nvmlInit, nvmlDeviceGetCount, nvmlDeviceGetHandleByIndex, nvmlDeviceGetUtilizationRates, nvmlShutdown, NVMLError
-            try:
-                nvmlInit()
-                device_count = nvmlDeviceGetCount()
-                for i in range(device_count):
-                    handle = nvmlDeviceGetHandleByIndex(i)
-                    utilization = nvmlDeviceGetUtilizationRates(handle)
-                    gpu_percent = utilization.gpu
-                    gpu_bar = ProgressBar(total=100, completed=gpu_percent, width=progress_bar_width)
-                    grid.add_row(f"[bold red]GPU {i}[/]: {gpu_percent:.1f}%", gpu_bar)
-                    gpu_rows += 1
-            except NVMLError:
-                pass
-            finally:
-                try:
-                    nvmlShutdown()
-                except NVMLError:
-                    pass
+        # Unified GPU overview rows (NVIDIA via NVML, Apple Silicon via ioreg).
+        try:
+            for label, percent in get_gpu_summary():
+                if percent is None:
+                    grid.add_row(f"[bold red]{label}[/]: n/a", "")
+                else:
+                    bar = ProgressBar(total=100, completed=percent, width=progress_bar_width)
+                    grid.add_row(f"[bold red]{label}[/]: {percent:.1f}%", bar)
+                gpu_rows += 1
+        except Exception:
+            pass
         
         disk_rows = 0
         if disk_io:
@@ -88,94 +82,66 @@ def live():
         overview_rows = 2 + gpu_rows + disk_rows  # CPU, Memory + GPUs + Disk
         overview_panel_height = overview_rows * 2  # Add padding for panel borders and title
 
-        # Dynamic GPU panel
+        # Dynamic GPU panel (autodetected backend: NVIDIA / Apple Silicon / none)
         gpu_panel_item = None
         gpu_panel_height = 0
-        
-        if HAS_NVML:
-            from pynvml import (nvmlInit, nvmlDeviceGetCount, nvmlDeviceGetHandleByIndex, 
-                              nvmlDeviceGetName, nvmlDeviceGetUtilizationRates, nvmlShutdown, 
-                              NVMLError, NVML_TEMPERATURE_GPU, nvmlDeviceGetTemperature, 
-                              nvmlDeviceGetFanSpeed, nvmlDeviceGetPowerUsage)
-            
-            try:
-                nvmlInit()
-                device_count = nvmlDeviceGetCount()
-                if device_count > 0:
-                    # Calculate dynamic column widths for GPU table
-                    gpu_table_width = min(terminal_width - 4, 120)  # Leave margin, max 120
-                    
-                    gpu_table = Table(title="GPU Details", width=gpu_table_width, expand=True)
-                    
-                    # Dynamic column widths based on terminal size
-                    col_widths = {
-                        'gpu': max(4, terminal_width // 20),
-                        'name': max(10, terminal_width // 8),
-                        'gpu_util': max(8, terminal_width // 15),
-                        'mem_util': max(8, terminal_width // 15),
-                        'temp': max(8, terminal_width // 15),
-                        'fan': max(8, terminal_width // 15),
-                        'power': max(8, terminal_width // 15)
-                    }
-                    
-                    gpu_table.add_column("GPU", style="cyan", width=col_widths['gpu'])
-                    gpu_table.add_column("Name", style="magenta", width=col_widths['name'])
-                    gpu_table.add_column("GPU%", justify="right", style="green", width=col_widths['gpu_util'])
-                    gpu_table.add_column("Mem%", justify="right", style="yellow", width=col_widths['mem_util'])
-                    gpu_table.add_column("Temp°C", justify="right", style="red", width=col_widths['temp'])
-                    gpu_table.add_column("Fan%", justify="right", style="blue", width=col_widths['fan'])
-                    gpu_table.add_column("Power W", justify="right", style="purple", width=col_widths['power'])
 
-                    for i in range(device_count):
-                        handle = nvmlDeviceGetHandleByIndex(i)
-                        
-                        try:
-                            gpu_name = nvmlDeviceGetName(handle)
-                            # Truncate long GPU names to fit
-                            # if len(gpu_name) > col_widths['name']:
-                                # gpu_name = gpu_name[:col_widths['name']] + "..."
-                        except NVMLError:
-                            gpu_name = "Unknown"
-                        
-                        # Get all GPU metrics with error handling
-                        try:
-                            utilization = nvmlDeviceGetUtilizationRates(handle)
-                            gpu_util = f"{utilization.gpu:.0f}"
-                            mem_util = f"{utilization.memory:.0f}"
-                        except NVMLError:
-                            gpu_util = "N/A"
-                            mem_util = "N/A"
+        try:
+            backend = detect_gpu_backend()
+            devices = get_gpu_devices() if backend != "none" else []
+            if devices:
+                gpu_table_width = min(terminal_width - 4, 120)  # Leave margin, max 120
 
-                        try:
-                            temperature = nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)
-                            temp_str = f"{temperature:.0f}"
-                        except NVMLError:
-                            temp_str = "N/A"
+                def _fmt(v, fmt="{:.0f}"):
+                    return fmt.format(v) if v is not None else "N/A"
 
-                        try:
-                            fan_speed = nvmlDeviceGetFanSpeed(handle)
-                            fan_str = f"{fan_speed:.0f}"
-                        except NVMLError:
-                            fan_str = "N/A"
+                if backend == "apple":
+                    gpu_table = Table(title="GPU Details (Apple Silicon)", width=gpu_table_width, expand=True)
+                    gpu_table.add_column("GPU", style="cyan", width=max(4, terminal_width // 20))
+                    gpu_table.add_column("Name", style="magenta", width=max(10, terminal_width // 8))
+                    gpu_table.add_column("Util%", justify="right", style="green")
+                    gpu_table.add_column("Rend%", justify="right", style="yellow")
+                    gpu_table.add_column("Tiler%", justify="right", style="red")
+                    gpu_table.add_column("Cores", justify="right", style="blue")
+                    gpu_table.add_column("Mem Used", justify="right", style="purple")
+                    for dev in devices:
+                        mem_used = dev.get("mem_used_bytes")
+                        mem_str = f"{mem_used / 1024**3:.1f}G" if mem_used else "N/A"
+                        cores = str(dev.get("cores")) if dev.get("cores") else "N/A"
+                        gpu_table.add_row(
+                            str(dev.get("index", 0)),
+                            str(dev.get("name", "Apple GPU")),
+                            _fmt(dev.get("util_gpu")),
+                            _fmt(dev.get("renderer_util")),
+                            _fmt(dev.get("tiler_util")),
+                            cores,
+                            mem_str,
+                        )
+                else:  # nvidia
+                    gpu_table = Table(title="GPU Details (NVIDIA)", width=gpu_table_width, expand=True)
+                    gpu_table.add_column("GPU", style="cyan", width=max(4, terminal_width // 20))
+                    gpu_table.add_column("Name", style="magenta", width=max(10, terminal_width // 8))
+                    gpu_table.add_column("GPU%", justify="right", style="green")
+                    gpu_table.add_column("Mem%", justify="right", style="yellow")
+                    gpu_table.add_column("Temp°C", justify="right", style="red")
+                    gpu_table.add_column("Fan%", justify="right", style="blue")
+                    gpu_table.add_column("Power W", justify="right", style="purple")
+                    for dev in devices:
+                        gpu_table.add_row(
+                            str(dev.get("index", 0)),
+                            str(dev.get("name", "Unknown")),
+                            _fmt(dev.get("util_gpu")),
+                            _fmt(dev.get("util_mem")),
+                            _fmt(dev.get("temp")),
+                            _fmt(dev.get("fan")),
+                            _fmt(dev.get("power")),
+                        )
 
-                        try:
-                            power_usage = nvmlDeviceGetPowerUsage(handle) / 1000
-                            power_str = f"{power_usage:.0f}"
-                        except NVMLError:
-                            power_str = "N/A"
-
-                        gpu_table.add_row(str(i), gpu_name, gpu_util, mem_util, temp_str, fan_str, power_str)
-                    
-                    gpu_panel_height = device_count + 8  # rows + header + borders + title
-                    gpu_panel_item = Panel(gpu_table, border_style="red", expand=True)
-                    
-            except NVMLError:
-                pass
-            finally:
-                try:
-                    nvmlShutdown()
-                except NVMLError:
-                    pass
+                gpu_panel_height = len(devices) + 8  # rows + header + borders + title
+                gpu_panel_item = Panel(gpu_table, border_style="red", expand=True)
+        except Exception:
+            gpu_panel_item = None
+            gpu_panel_height = 0
 
         # Dynamic Process Table
         available_height = terminal_height - overview_panel_height - gpu_panel_height - 2
@@ -199,16 +165,24 @@ def live():
         table.add_column("Process Name", style="magenta", width=col_ratios['name'])
         table.add_column("CPU %", justify="right", style="green", width=col_ratios['cpu'])
         table.add_column("Memory %", justify="right", style="yellow", width=col_ratios['memory'])
-        table.add_column("Read MB", justify="right", style="blue", width=col_ratios['read'])
-        table.add_column("Write MB", justify="right", style="red", width=col_ratios['write'])
+        # Per-process I/O doesn't exist on macOS (no Process.io_counters);
+        # hide the columns there instead of showing all-zero values.
+        show_proc_io = hasattr(psutil.Process, "io_counters")
+        if show_proc_io:
+            table.add_column("Read MB", justify="right", style="blue", width=col_ratios['read'])
+            table.add_column("Write MB", justify="right", style="red", width=col_ratios['write'])
 
         # Update process list periodically
+        # NOTE: 'io_counters' is intentionally NOT requested here: it is not
+        # a valid process_iter attr on macOS (psutil raises ValueError), so
+        # per-process I/O is fetched lazily below with a NotImplementedError
+        # guard instead.
         current_time = time.time()
         if current_time - last_sort_time > 2:
             last_sort_time = current_time
             try:
                 process_list = sorted(
-                    psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'io_counters']),
+                    psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']),
                     key=lambda p: p.info.get('cpu_percent', 0) or 0,
                     reverse=True
                 )
@@ -231,21 +205,22 @@ def live():
                 # if len(name) > col_ratios['name'] - 2:
                 #     name = name[:col_ratios['name'] - 5] + "..."
                 
-                io_counters = proc.info.get('io_counters')
+                io_counters = None
+                if show_proc_io:
+                    try:
+                        io_counters = proc.io_counters()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, NotImplementedError):
+                        io_counters = None
                 if io_counters:
                     read_mb = io_counters.read_bytes / 1024**2
                     write_mb = io_counters.write_bytes / 1024**2
                 else:
                     read_mb = write_mb = 0
-                
-                table.add_row(
-                    str(pid),
-                    name,
-                    f"{cpu_pct:.1f}",
-                    f"{mem_pct:.1f}",
-                    f"{read_mb:.1f}",
-                    f"{write_mb:.1f}",
-                )
+
+                row = [str(pid), name, f"{cpu_pct:.1f}", f"{mem_pct:.1f}"]
+                if show_proc_io:
+                    row += [f"{read_mb:.1f}", f"{write_mb:.1f}"]
+                table.add_row(*row)
                 added_processes += 1
                 
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
@@ -274,6 +249,8 @@ def live():
         layout.split(*sections)
         return layout
 
+    # Warm up CPU counters (first psutil reading is always 0.0, notably on macOS).
+    psutil.cpu_percent(interval=None)
     # Start the live display
     with Live(generate_layout(), screen=True, transient=True, refresh_per_second=1) as live:
         try:
@@ -295,7 +272,14 @@ def start_collector():
     """Starts the background data collection service."""
     click.echo("Starting data collector in the background...")
     try:
-        subprocess.Popen(["python", "-m", "src.procmon.collector"])
+        # Use the current interpreter so venv/uv/Apple Silicon setups work
+        # (plain "python" may not exist or may point at the wrong env).
+        subprocess.Popen(
+            [sys.executable, "-m", "src.procmon.collector"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         click.echo("Data collector started. You can close this terminal.")
     except Exception as e:
         click.echo(f"Error starting collector: {e}")
@@ -350,6 +334,69 @@ def status_collector():
 def history(process_name, pid, start_time, end_time, aggregate, output_format, gpu, gpu_index):
     """Query historical process data."""
     query_history(process_name, pid, start_time, end_time, aggregate, output_format, gpu, gpu_index)
+
+@main.command()
+def doctor():
+    """Autodetect platform, GPU, database and Docker; report what will work."""
+    import shutil
+
+    console = Console()
+    info = get_platform_info()
+    backend = detect_gpu_backend()
+
+    table = Table(title="ProcMon Doctor (autodetect)")
+    table.add_column("Check", style="cyan")
+    table.add_column("Result", style="magenta")
+
+    table.add_row("Platform", info.get("platform_label", "Unknown"))
+    table.add_row("Chip", str(info.get("chip") or "n/a"))
+    table.add_row("Model", str(info.get("model") or "n/a"))
+    if info.get("is_rosetta"):
+        table.add_row("Rosetta", "[yellow]translated (x86_64) -- use native arm64 Python for best results[/yellow]")
+    else:
+        table.add_row("Rosetta", "no (native)")
+
+    if backend == "apple":
+        devs = get_gpu_devices()
+        detail = devs[0]["name"] if devs else "Apple Silicon GPU"
+        table.add_row("GPU backend", f"[green]apple[/green] ({detail}, via ioreg, no sudo needed)")
+    elif backend == "nvidia":
+        devs = get_gpu_devices()
+        names = ", ".join(d["name"] for d in devs) if devs else "NVIDIA GPU"
+        table.add_row("GPU backend", f"[green]nvidia[/green] ({names}, via NVML)")
+    else:
+        table.add_row("GPU backend", "[yellow]none[/yellow] (live view + collector run CPU-only)")
+
+    try:
+        from .db import get_db_connection, is_sqlite
+
+        conn = get_db_connection()
+        if conn:
+            if is_sqlite(conn):
+                table.add_row("Database", f"[green]local SQLite[/green] ({conn.execute('PRAGMA database_list').fetchall()[0][2]})")
+            else:
+                table.add_row("Database", "[green]reachable[/green] (PostgreSQL/TimescaleDB)")
+            conn.close()
+        else:
+            table.add_row("Database", "[red]unreachable[/red] (run: procmon setup-db)")
+    except Exception as e:
+        table.add_row("Database", f"[red]error: {e}[/red]")
+
+    docker = shutil.which("docker")
+    if docker:
+        try:
+            out = subprocess.run(["docker", "--version"], capture_output=True, text=True, timeout=10)
+            table.add_row("Docker", f"[green]{out.stdout.strip() or 'found'}[/green]")
+        except Exception:
+            table.add_row("Docker", "[green]found[/green]")
+    else:
+        table.add_row("Docker", "[yellow]not found[/yellow] (needed for TimescaleDB history)")
+
+    table.add_row("Python", f"{sys.version.split()[0]} ({sys.executable})")
+    console.print(table)
+    if backend == "apple":
+        console.print("[dim]Note: Apple GPU temp/fan/power need sudo powermetrics; util% + renderer/tiler work without sudo.[/dim]")
+
 
 if __name__ == "__main__":
     main()

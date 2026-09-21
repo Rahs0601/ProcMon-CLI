@@ -1,43 +1,68 @@
 # ProcMon-CLI
 
-A CLI tool for monitoring system processes and their resource usage, with historical data storage in TimescaleDB.
+A CLI tool for monitoring system processes and their resource usage, with historical data storage in TimescaleDB (or a zero-setup local SQLite file).
 
 ## Features
 
-- Live process monitoring (CPU, Memory)
-- Historical data collection and storage in TimescaleDB
+- Live process monitoring (CPU, Memory, GPU)
+- Historical data collection and storage (TimescaleDB via Docker, or local SQLite)
 - Aggregated historical data (hourly, daily, weekly, monthly)
+- Apple Silicon support: auto-detects the integrated GPU (no sudo, no NVIDIA bits) and skips `pynvml` on macOS
 
 ## Setup
 
-### 1. Database Setup (TimescaleDB with Docker)
-
-Ensure you have Docker and Docker Compose installed.
-
-Navigate to the `ProcMon-CLI` directory and run:
+### 0. Check your machine (autodetect)
 
 ```bash
-docker-compose up -d
+uv sync
+uv run python -m src.procmon.cli doctor
 ```
 
-This will start a PostgreSQL container with TimescaleDB enabled on port `5432`.
+`doctor` reports platform (Apple Silicon / Rosetta / Intel / Linux), the GPU
+backend in use (`apple` / `nvidia` / `none`), database reachability, Docker,
+and Python -- so you know what will work before starting anything.
+
+### 1a. Database Setup -- local mode (no Docker, recommended on Apple Silicon)
+
+Nothing to install. If PostgreSQL is unreachable, ProcMon automatically uses
+a local SQLite file at `./data/procmon-local.db` (stdlib only):
+
+```bash
+uv run python -m src.procmon.cli setup-db
+```
+
+Optional overrides:
+
+```bash
+DATABASE_URL="sqlite:///./data/my.db" procmon setup-db   # explicit SQLite file
+PROCMON_SQLITE_PATH=/tmp/procmon.db procmon setup-db     # fallback location
+PROCMON_NO_SQLITE_FALLBACK=1 procmon setup-db            # Postgres-only (CI)
+```
+
+### 1b. Database Setup -- TimescaleDB with Docker (optional)
+
+Ensure you have Docker and Docker Compose installed. The compose file pins a
+multi-arch image (`timescale/timescaledb:2.17.2-pg17`) so Apple Silicon pulls
+a native ARM64 image:
+
+```bash
+docker compose up -d
+uv run python -m src.procmon.cli setup-db
+```
+
+Set `DATABASE_URL=postgresql://procmon:password@localhost:5432/procmon` (the
+default) to use it. `--aggregate` queries use TimescaleDB continuous
+aggregates there; in local SQLite mode the same flags are emulated in SQL.
 
 ### 2. Application Setup
 
-It's recommended to use `poetry` for dependency management.
-
 ```bash
-# Install poetry if you haven't already
-curl -sSL https://install.python-poetry.org | python3 -
-
 # Navigate to the project directory
 cd ProcMon-CLI
 
-# Install dependencies
-poetry install
-
-# Activate the virtual environment
-poetry shell
+# Install dependencies (uv fetches a native ARM64 Python on Apple Silicon;
+# pynvml is installed on Linux/Windows only)
+uv sync
 ```
 
 ## Usage

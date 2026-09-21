@@ -1,12 +1,30 @@
 
-from psycopg2 import Error
 from rich.console import Console
 from rich.table import Table
-from .db import get_db_connection
+from .db import get_db_connection, adapt_query, is_sqlite, DB_ERRORS
 
 import json
 import csv
 from io import StringIO
+
+# Local (SQLite) bucket expressions emulating the TimescaleDB continuous
+# aggregates, so --aggregate works with zero infrastructure.
+SQLITE_BUCKET_EXPR = {
+    "hourly": "strftime('%Y-%m-%d %H:00', time)",
+    "daily": "date(time)",
+    "weekly": "strftime('%Y-W%W', time)",
+    "monthly": "strftime('%Y-%m', time)",
+}
+
+
+def _fmt_num(value):
+    """Format a possibly-NULL metric (Apple GPUs store NULL temp/fan/power)."""
+    if value is None:
+        return "N/A"
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return str(value)
 
 def query_history(
     process_name: str = None,
@@ -36,14 +54,29 @@ def query_history(
             table_name = "gpu_usage"
             columns = "time, gpu_index, gpu_name, utilization_gpu, utilization_memory, temperature_gpu, fan_speed, power_usage"
             order_by = "time"
+            group_by = None
         elif aggregate:
-            table_name = f"processes_{aggregate}"
-            columns = "bucket, name, max_cpu_percent, avg_cpu_percent, max_memory_percent, avg_memory_percent"
-            order_by = "bucket"
+            if is_sqlite(conn):
+                # Emulate continuous aggregates on the fly for local mode.
+                bucket_expr = SQLITE_BUCKET_EXPR[aggregate]
+                table_name = "processes"
+                columns = (
+                    f"{bucket_expr} AS bucket, name, MAX(cpu_percent) AS max_cpu_percent, "
+                    "AVG(cpu_percent) AS avg_cpu_percent, MAX(memory_percent) AS max_memory_percent, "
+                    "AVG(memory_percent) AS avg_memory_percent"
+                )
+                order_by = "bucket"
+                group_by = "bucket, name"
+            else:
+                table_name = f"processes_{aggregate}"
+                columns = "bucket, name, max_cpu_percent, avg_cpu_percent, max_memory_percent, avg_memory_percent"
+                order_by = "bucket"
+                group_by = None
         else:
             table_name = "processes"
             columns = "time, pid, name, cpu_percent, memory_percent"
             order_by = "time"
+            group_by = None
 
         query = f"SELECT {columns} FROM {table_name} WHERE 1=1"
         params = []
@@ -66,10 +99,13 @@ def query_history(
         if end_time:
             query += " AND time <= %s"
             params.append(end_time)
-        
+
+        if group_by:
+            query += f" GROUP BY {group_by}"
+
         query += f" ORDER BY {order_by} DESC LIMIT 100"
 
-        cur.execute(query, params)
+        cur.execute(adapt_query(query, conn), params)
         rows = cur.fetchall()
 
         if not rows:
@@ -102,11 +138,11 @@ def query_history(
                         str(row[0]),
                         str(row[1]),
                         str(row[2]),
-                        f"{row[3]:.2f}",
-                        f"{row[4]:.2f}",
-                        f"{row[5]:.2f}",
-                        f"{row[6]:.2f}",
-                        f"{row[7]:.2f}"
+                        _fmt_num(row[3]),
+                        _fmt_num(row[4]),
+                        _fmt_num(row[5]),
+                        _fmt_num(row[6]),
+                        _fmt_num(row[7])
                     )
             else:
                 table = Table(title=f"Historical Process Data ({aggregate if aggregate else 'Raw'})")
@@ -129,23 +165,23 @@ def query_history(
                         table.add_row(
                             str(row[0]),
                             str(row[1]),
-                            f"{row[2]:.2f}",
-                            f"{row[3]:.2f}",
-                            f"{row[4]:.2f}",
-                            f"{row[5]:.2f}"
+                            _fmt_num(row[2]),
+                            _fmt_num(row[3]),
+                            _fmt_num(row[4]),
+                            _fmt_num(row[5])
                         )
                     else:
                         table.add_row(
                             str(row[0]),
                             str(row[1]),
                             str(row[2]),
-                            f"{row[3]:.2f}",
-                            f"{row[4]:.2f}"
+                            _fmt_num(row[3]),
+                            _fmt_num(row[4])
                         )
             
             console.print(table)
 
-    except Error as e:
+    except DB_ERRORS as e:
         console.print(f"[bold red]Database error: {e}[/bold red]")
     finally:
         conn.close()
