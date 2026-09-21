@@ -1,4 +1,4 @@
-"""Unified GPU backend with autodetection.
+"""Unified GPU backend with autodetection (lightweight).
 
 Backends:
   - ``"nvidia"``: NVIDIA GPUs via NVML (``pynvml``). Linux / Windows,
@@ -11,15 +11,18 @@ Backends:
 non-macOS platforms (see ``pyproject.toml``) and every import here is
 guarded, so Apple Silicon works with zero NVIDIA bits installed.
 
+Lightweight notes: NVML init/shutdown and the ``ioreg`` subprocess are
+both throttled with small TTL caches, so per-frame UI polling stays
+cheap (no process spawn more often than ``_IOREG_TTL`` seconds, no
+NVML re-init more often than ``_BACKEND_TTL`` seconds).
+
 Public API:
     detect_gpu_backend() -> "nvidia" | "apple" | "none"
     has_gpu() -> bool
     get_gpu_devices() -> list[dict]
     get_gpu_summary() -> list[(label, percent|None)]
-    collect_gpu_rows_for_db() -> list[tuple]  (matches ``gpu_usage`` schema)
 
-Backward-compat flags (``collector.py`` / ``cli.py`` historically used
-``HAS_NVML`` directly):
+Backward-compat flags:
     HAS_NVML, HAS_APPLE_GPU
 """
 
@@ -29,8 +32,17 @@ import functools
 import plistlib
 import shutil
 import subprocess
+import time
 
 from .platform_info import is_apple_silicon
+
+#: Minimum seconds between NVML backend re-probes (init/shutdown is costly).
+_BACKEND_TTL = 30.0
+#: Minimum seconds between ioreg subprocess spawns.
+_IOREG_TTL = 2.0
+
+_backend_cache: dict = {"ts": 0.0, "value": "none"}
+_ioreg_cache: dict = {"ts": 0.0, "value": None}
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +72,23 @@ def _has_nvidia() -> bool:
     return _try_nvml_count() > 0
 
 
+#: Per-backend NVML device refresh floor (init/shutdown + reads are costly).
+_NVML_DEVICE_TTL = 2.0
+_nvml_devices_cache: dict = {"ts": 0.0, "value": []}
+
+
 def _nvidia_devices() -> list[dict]:
-    """Full NVIDIA device list. Returns [] on any failure."""
+    """Full NVIDIA device list (memoized for 2s). Returns [] on failure."""
+    now = time.monotonic()
+    if now - _nvml_devices_cache["ts"] < _NVML_DEVICE_TTL:
+        return _nvml_devices_cache["value"]
+    value = _nvidia_devices_uncached()
+    _nvml_devices_cache["value"] = value
+    _nvml_devices_cache["ts"] = now
+    return value
+
+
+def _nvidia_devices_uncached() -> list[dict]:
     try:
         from pynvml import (
             NVML_TEMPERATURE_GPU,
@@ -132,7 +159,17 @@ def _nvidia_devices() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def _ioreg_apple_gpu() -> dict | None:
-    """Query AGXAccelerator via ioreg plist. Returns None when unavailable."""
+    """Query AGXAccelerator via ioreg plist (memoized for 2s)."""
+    now = time.monotonic()
+    if _ioreg_cache["value"] is not None and now - _ioreg_cache["ts"] < _IOREG_TTL:
+        return _ioreg_cache["value"]
+    result = _ioreg_apple_gpu_uncached()
+    _ioreg_cache["value"] = result
+    _ioreg_cache["ts"] = now
+    return result
+
+
+def _ioreg_apple_gpu_uncached() -> dict | None:
     ioreg = shutil.which("ioreg")
     if ioreg is None:
         return None
@@ -173,7 +210,7 @@ def _apple_static_info() -> dict | None:
     info = _ioreg_apple_gpu()
     if info is None:
         # ioreg missing but we are on Apple Silicon: still report a device
-        # with static info from chip name so UI/collector keep working.
+        # with static info from chip name so UI keeps working.
         from .platform_info import get_chip_name
 
         chip = get_chip_name() or "Apple Silicon"
@@ -228,13 +265,23 @@ def detect_gpu_backend() -> str:
     """Autodetect GPU backend: 'nvidia', 'apple', or 'none'.
 
     NVIDIA is probed first (it can exist on Linux/Windows regardless of
-    CPU arch); Apple Silicon is the fallback on macOS arm64.
+    CPU arch); Apple Silicon is the fallback on macOS arm64. The result
+    is memoized for ``_BACKEND_TTL`` seconds so a live UI loop does not
+    re-init/shutdown NVML every frame.
     """
+    now = time.monotonic()
+    if now - _backend_cache["ts"] < _BACKEND_TTL:
+        return _backend_cache["value"]
+    backend: str
     if _has_nvidia():
-        return "nvidia"
-    if _has_apple_gpu():
-        return "apple"
-    return "none"
+        backend = "nvidia"
+    elif _has_apple_gpu():
+        backend = "apple"
+    else:
+        backend = "none"
+    _backend_cache["value"] = backend
+    _backend_cache["ts"] = now
+    return backend
 
 
 def has_gpu() -> bool:

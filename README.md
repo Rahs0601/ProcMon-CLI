@@ -1,116 +1,108 @@
 # ProcMon-CLI
 
-A CLI tool for monitoring system processes and their resource usage, with historical data storage in TimescaleDB (or a zero-setup local SQLite file).
+A lightweight CLI for monitoring system processes and their resource usage,
+with in-memory ups/downs graphs. **No database, no background service, no
+disk I/O** — everything lives in RAM and resets when you quit.
 
 ## Features
 
-- Live process monitoring (CPU, Memory, GPU)
-- Historical data collection and storage (TimescaleDB via Docker, or local SQLite)
-- Aggregated historical data (hourly, daily, weekly, monthly)
-- Apple Silicon support: auto-detects the integrated GPU (no sudo, no NVIDIA bits) and skips `pynvml` on macOS
+- Interactive `live` view (htop-style): sort, filter, scroll, pause, process
+  detail, and help overlays
+- Real-time ups/downs graphs (btop-style block bars) for CPU, Memory, and GPU,
+  built in-memory
+- Per-process CPU trend bars straight in the process table
+- `watch <pid>`: dedicate the full screen to one process's CPU/Memory graphs
+- One-shot `top` and `stat` snapshots for scripting / crontabs
+- Apple Silicon support: auto-detects the integrated GPU (no sudo, no NVIDIA
+  bits) and skips `pynvml` on macOS; NVIDIA via NVML on Linux/Windows
+- Lightweight by design: sampling happens once per second (configurable),
+  GPU `ioreg`/NVML calls are time-cached, per-process I/O reads are throttled,
+  and history buffers are bounded — so the monitor itself uses almost no CPU
 
 ## Setup
 
-### 0. Check your machine (autodetect)
-
 ```bash
-uv sync
-uv run python -m src.procmon.cli doctor
+uv sync               # installs dependencies (no Docker, no database)
+uv run python -m src.procmon doctor   # autodetect platform / GPU
 ```
 
 `doctor` reports platform (Apple Silicon / Rosetta / Intel / Linux), the GPU
-backend in use (`apple` / `nvidia` / `none`), database reachability, Docker,
-and Python -- so you know what will work before starting anything.
-
-### 1a. Database Setup -- local mode (no Docker, recommended on Apple Silicon)
-
-Nothing to install. If PostgreSQL is unreachable, ProcMon automatically uses
-a local SQLite file at `./data/procmon-local.db` (stdlib only):
-
-```bash
-uv run python -m src.procmon.cli setup-db
-```
-
-Optional overrides:
-
-```bash
-DATABASE_URL="sqlite:///./data/my.db" procmon setup-db   # explicit SQLite file
-PROCMON_SQLITE_PATH=/tmp/procmon.db procmon setup-db     # fallback location
-PROCMON_NO_SQLITE_FALLBACK=1 procmon setup-db            # Postgres-only (CI)
-```
-
-### 1b. Database Setup -- TimescaleDB with Docker (optional)
-
-Ensure you have Docker and Docker Compose installed. The compose file pins a
-multi-arch image (`timescale/timescaledb:2.17.2-pg17`) so Apple Silicon pulls
-a native ARM64 image:
-
-```bash
-docker compose up -d
-uv run python -m src.procmon.cli setup-db
-```
-
-Set `DATABASE_URL=postgresql://procmon:password@localhost:5432/procmon` (the
-default) to use it. `--aggregate` queries use TimescaleDB continuous
-aggregates there; in local SQLite mode the same flags are emulated in SQL.
-
-### 2. Application Setup
-
-```bash
-# Navigate to the project directory
-cd ProcMon-CLI
-
-# Install dependencies (uv fetches a native ARM64 Python on Apple Silicon;
-# pynvml is installed on Linux/Windows only)
-uv sync
-```
+backend in use (`apple` / `nvidia` / `none`), and the Python that will run.
 
 ## Usage
 
-### Live Monitoring
-
-To view real-time process information:
+### Live monitoring
 
 ```bash
-procmon live
+procmon live                       # full interactive live view
+procmon live --interval 2          # sample every 2s (lighter)
+procmon live --samples 120         # keep 2 minutes of history in RAM
 ```
 
-### Historical Data Collection
+Interactive keys:
 
-To start the background data collection service, run:
+| Key | Action |
+| --- | --- |
+| `q` | Quit |
+| `Tab` / `←` `→` | Cycle sort column (cpu / mem / pid / name) |
+| `r` | Reverse sort order |
+| `/` | Filter processes by name (type to filter, `Esc` to clear) |
+| `p` | Pause / resume sampling |
+| `↑` `↓` / `PgUp` `PgDn` / `Home` `End` | Scroll the process table |
+| `Space` | Select / deselect a row |
+| `Enter` | Process detail view |
+| `c` | Toggle colour |
+| `h` / `?` | Help overlay (`Esc` closes overlays) |
+
+The top panel shows the history graphs (last `--samples` samples) with
+min/max/last and a trend arrow (▲ up · ▼ down · ► flat). Each process row in
+the table carries a bar of its recent CPU%.
+
+### One-shot snapshots
 
 ```bash
-procmon start-collector
+procmon top --limit 10             # sorted process list + CPU/MEM table
+procmon stat --interval 0.5 --seconds 3   # short sample, system overview
 ```
 
-This will run the collector in the background, continuously collecting process data.
-
-To check the status of the collector:
+### Watching a single process
 
 ```bash
-procmon status-collector
+procmon watch 1234
+procmon watch 1234 --samples 300 --interval 0.5
 ```
 
-To stop the collector:
+Full-screen CPU and Memory ups/downs for one PID. `q` quits, `p` pauses.
 
-```bash
-procmon stop-collector
+### Configuration
+
+`~/.config/procmon/config.toml` (all keys optional):
+
+```toml
+interval = 1.0        # seconds between samples
+samples = 60          # live history buffer size
+watch_samples = 120   # watch history buffer size
+default_sort = "cpu"  # cpu | mem | pid | name
+color = true
+
+[thresholds]          # colour ramp for percentages
+low = 50.0
+high = 80.0
 ```
 
-### Querying Historical Data
+### Healthy defaults — low resource use
 
-To query historical process data, use the `history` command. You can filter by process name, PID, time range, and aggregate data.
+- Sampling is rate-limited to `--interval` (default 1s); the render loop
+  re-reads only cached values between samples
+- GPU polling is time-cached (backend re-probe ≤ every 30s, `ioreg` / NVML
+  device reads ≤ every 2s)
+- Per-process I/O counters are cached (≤ every 2s) and only read for the
+  visible rows
+- History buffers are bounded (default 60 samples; `live` caps at 300, `watch`
+  at 600), so memory stays flat no matter how long you run it
 
-```bash
-procmon history --process-name python --start-time "2 hours ago" --aggregate hourly
-procmon history --pid 1234 --end-time "now"
-procmon history -n chrome -s "2023-01-01" -e "2023-01-02" -a daily
-```
+## Notes
 
-**Output Formats:**
-You can specify the output format using the `-o` or `--output-format` option. Supported formats are `table` (default), `json`, and `csv`.
-
-```bash
-procmon history -n python -o json
-procmon history -a daily -o csv
-```
+- On Apple Silicon, GPU temp/fan/power need `sudo powermetrics`; utilization,
+  renderer/tiler % work without sudo via `ioreg`.
+- `pynvml` is installed only on non-macOS platforms (see `pyproject.toml`).
