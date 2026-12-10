@@ -13,10 +13,12 @@ from rich.text import Text
 
 from . import config as cfgmod
 from .config import load as load_config
-from .gpu import detect_gpu_backend, get_gpu_devices, get_gpu_summary
+from .gpu import (detect_gpu_backend, get_gpu_devices, get_gpu_summary,
+                   get_gpu_temp_summary)
 from .graphs import (FLAT_ARROW, UP_ARROW, DOWN_ARROW, History, ProcessHistory,
                       SystemHistory, TTLCache, bar_single, cores_bars,
-                      pct_style)
+                      pct_style, temp_style)
+from .sensors import get_cpu_temp
 from .keyboard import KeyReader
 from .platform_info import get_platform_info
 
@@ -130,7 +132,8 @@ class Sampler:
             "cpu": 0.0, "cores": [], "mem_pct": 0.0, "mem_used": 0,
             "mem_total": 0, "swap_pct": 0.0, "swap_used": 0, "swap_total": 0,
             "loadavg": None, "uptime": "", "disk": None, "net": None,
-            "gpu_rows": [], "infos": [], "nprocs": 0,
+            "gpu_rows": [], "gpu_temps": [], "cpu_temp": None,
+            "infos": [], "nprocs": 0,
         }
 
     def warmup(self) -> None:
@@ -192,6 +195,13 @@ class Sampler:
         except Exception:
             s["gpu_rows"] = []
 
+        try:
+            s["cpu_temp"] = get_cpu_temp()
+            s["gpu_temps"] = get_gpu_temp_summary()
+        except Exception:
+            s["cpu_temp"] = None
+            s["gpu_temps"] = []
+
         infos = []
         try:
             procs = psutil.process_iter(['pid', 'name'])
@@ -237,7 +247,7 @@ def _arrow_text(arrow, color=True):
 
 
 def _history_line(label, hist, width, ui, low=0.0, high=None,
-                  unit="%", label_w=9):
+                  unit="%", label_w=9, style_fn=None):
     lo, hi, last = hist.stats()
     stats_w = 24
     graph_w = max(8, width - label_w - stats_w)
@@ -248,7 +258,8 @@ def _history_line(label, hist, width, ui, low=0.0, high=None,
     if last is None:
         t.append("—", style="dim")
     else:
-        style = pct_style(last, ui.th_lo, ui.th_hi) if ui.color else ""
+        pick = style_fn or (lambda v: pct_style(v, ui.th_lo, ui.th_hi))
+        style = pick(last) if ui.color else ""
         t.append(f"{last:>5.1f}{unit}", style=f"bold {style}".strip())
         t.append(f"  lo {lo:.0f} hi {hi:.0f}", style="dim")
         t.append("  ")
@@ -263,6 +274,13 @@ def _history_panel(sys_hist, focus_hist, focus_label, width, ui):
     ]
     for i, (label, hist) in enumerate(sys_hist.gpu.items()):
         lines.append(_history_line(f"GPU{i}", hist, width, ui))
+    lines.append(_history_line("TEMP", sys_hist.cpu_temp, width, ui,
+                               unit="°C", label_w=9, style_fn=temp_style))
+    for i, (label, hist) in enumerate(sys_hist.gpu_temp.items()):
+        if any(v is not None for v in hist.values()):
+            lines.append(_history_line(f"GPU{i}°", hist, width, ui,
+                                       unit="°C", label_w=9,
+                                       style_fn=temp_style))
     if focus_hist is not None:
         lines.append(Text(" "))
         lines.append(_history_line(focus_label[:6], focus_hist, width, ui,
@@ -296,6 +314,12 @@ def _overview_panel(state, bar_w, ui):
 
     if state["cores"]:
         grid.add_row("CORES", cores_bars(s["cores"]))
+        rows += 1
+
+    if s.get("cpu_temp") is not None:
+        style = temp_style(s["cpu_temp"]) if ui.color else ""
+        grid.add_row("TEMP", Text(f"{s['cpu_temp']:.1f}°C",
+                                  style=f"bold {style}".strip()))
         rows += 1
 
     if s["swap_total"]:
@@ -690,7 +714,9 @@ def live(process_name, pid, samples, interval, sort):
 
 def _push_sample(sampler, sys_hist, proc_hist, focus_hist, pid=None):
     sys_hist.push(sampler.state["cpu"], sampler.state["mem_pct"],
-                  _short_gpu(sampler.state["gpu_rows"]))
+                  _short_gpu(sampler.state["gpu_rows"]),
+                  cpu_temp=sampler.state["cpu_temp"],
+                  gpu_temp_rows=sampler.state["gpu_temps"])
     samples = [(i["pid"], i["name"], i["cpu"]) for i in sampler.state["infos"]]
     proc_hist.push(samples)
     if focus_hist is not None and pid is not None:
@@ -922,6 +948,9 @@ def top(sort, process_name, pid, limit, interval):
     grid.add_row("MEM", f"[yellow]{sampler.state['mem_used']/1024**3:.1f}G/{sampler.state['mem_total']/1024**3:.1f}G[/]")
     if sampler.state["cores"]:
         grid.add_row("CORES", cores_bars(sampler.state["cores"]))
+    if sampler.state["cpu_temp"] is not None:
+        grid.add_row("TEMP", f"[{temp_style(sampler.state['cpu_temp'])}]"
+                             f"{sampler.state['cpu_temp']:.1f}°C[/]")
 
     console.print(Panel(grid, title="System Snapshot", border_style="green"))
     proc_hist = ProcessHistory(maxlen=10)
@@ -962,7 +991,9 @@ def stat(interval, seconds, samples):
         time.sleep(interval)
         sampler.tick()
         sys_hist.push(sampler.state["cpu"], sampler.state["mem_pct"],
-                      _short_gpu(sampler.state["gpu_rows"]))
+                      _short_gpu(sampler.state["gpu_rows"]),
+                      cpu_temp=sampler.state["cpu_temp"],
+                      gpu_temp_rows=sampler.state["gpu_temps"])
 
     term_w = console.size.width or 100
     ui = UI(color=cfg["color"], thresholds=cfg["thresholds"])
@@ -973,6 +1004,12 @@ def stat(interval, seconds, samples):
     ]
     for i, (label, hist) in enumerate(sys_hist.gpu.items()):
         lines.append(_history_line(f"GPU{i}", hist, term_w - 4, ui))
+    lines.append(_history_line("TEMP", sys_hist.cpu_temp, term_w - 4, ui,
+                               unit="°C", style_fn=temp_style))
+    for i, (label, hist) in enumerate(sys_hist.gpu_temp.items()):
+        if any(v is not None for v in hist.values()):
+            lines.append(_history_line(f"GPU{i}°", hist, term_w - 4, ui,
+                                       unit="°C", style_fn=temp_style))
     graphs = Panel(Text("\n").join(lines), title=f"Block charts · {n}s sample",
                    border_style="magenta")
 

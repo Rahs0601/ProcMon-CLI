@@ -11,7 +11,9 @@ from src.procmon.graphs import (
     _lerp_color,
     bar_series,
     bar_single,
+    pct_style,
     sparkline,
+    temp_style,
     trend_arrow,
 )
 
@@ -90,6 +92,29 @@ def test_system_history_gpu_alignment():
     sh.push(55.0, 42.0, [("g0", 20)])
     sh.push(60.0, 44.0, [])  # gpu missing -> aligned None sample
     assert sh.gpu["g0"].values() == [10.0, 20.0, None]
+
+
+def test_system_history_temperature_alignment():
+    sh = SystemHistory(maxlen=10)
+    sh.push(50.0, 40.0, cpu_temp=35.0, gpu_temp_rows=[("GPU 0", 45.0)])
+    sh.push(55.0, 42.0, cpu_temp=36.0, gpu_temp_rows=[("GPU 0", 47.0)])
+    sh.push(60.0, 44.0, cpu_temp=None, gpu_temp_rows=[])
+    assert sh.cpu_temp.values() == [35.0, 36.0, None]
+    assert sh.gpu_temp["GPU 0"].values() == [45.0, 47.0, None]
+    assert sh.has_temp_data()
+
+
+def test_temp_style_thresholds():
+    assert temp_style(None) == "dim"
+    assert temp_style(40.0) == "green"
+    assert temp_style(65.0) == "yellow"
+    assert temp_style(95.0) == "red"
+
+
+def test_pct_and_temp_style_are_distinct():
+    # 50°C is cool, but 50% load is mid-scale -> different styles
+    assert temp_style(50.0) == "green"
+    assert pct_style(50.0) == "yellow"
 
 
 def test_process_history_prunes_dead_pids():

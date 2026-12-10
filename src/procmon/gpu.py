@@ -320,6 +320,17 @@ def get_gpu_summary() -> list[tuple[str, float | None]]:
     return rows
 
 
+def get_gpu_temp_summary() -> list[tuple[str, float | None]]:
+    """Compact (label, °C) pairs — NVIDIA only; Apple temp needs sudo."""
+    rows: list[tuple[str, float | None]] = []
+    for dev in get_gpu_devices():
+        if dev.get("backend") == "apple":
+            continue  # temp is always None without powermetrics
+        label = f"GPU {dev.get('index', 0)}"
+        rows.append((label, dev.get("temp")))
+    return rows
+
+
 def collect_gpu_rows_for_db() -> list[tuple]:
     """Rows matching the ``gpu_usage`` INSERT schema.
 

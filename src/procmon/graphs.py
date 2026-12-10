@@ -66,6 +66,17 @@ def pct_style(value, lo: float = 50.0, hi: float = 80.0) -> str:
     return "red"
 
 
+def temp_style(celsius, lo: float = 55.0, hi: float = 80.0) -> str:
+    """Rich style for a temperature in °C: cool green → warm yellow → hot red."""
+    if celsius is None:
+        return "dim"
+    if celsius < lo:
+        return "green"
+    if celsius < hi:
+        return "yellow"
+    return "red"
+
+
 #: Smooth load ramp stops: (ratio, rgb). More stops == richer depth.
 _RAMP = [
     (0.00, (40, 190, 90)),    # green
@@ -304,17 +315,22 @@ class History:
 
 
 class SystemHistory:
-    """Rolling CPU / memory / GPU histories for the live view."""
+    """Rolling CPU / memory / GPU / temperature histories for the live view."""
 
     def __init__(self, maxlen: int = 60):
         self.cpu = History(maxlen)
         self.mem = History(maxlen)
         self.gpu: dict[str, History] = defaultdict(lambda: History(maxlen))
+        self.cpu_temp = History(maxlen)
+        self.gpu_temp: dict[str, History] = defaultdict(lambda: History(maxlen))
 
     def push(self, cpu: float | None, mem: float | None,
-             gpu_rows: list[tuple[str, float | None]] | None = None) -> None:
+             gpu_rows: list[tuple[str, float | None]] | None = None,
+             cpu_temp: float | None = None,
+             gpu_temp_rows: list[tuple[str, float | None]] | None = None) -> None:
         self.cpu.push(cpu)
         self.mem.push(mem)
+        self.cpu_temp.push(cpu_temp)
         seen: set[str] = set()
         for label, percent in gpu_rows or []:
             self.gpu[label].push(percent)
@@ -322,6 +338,22 @@ class SystemHistory:
         for label, hist in self.gpu.items():
             if label not in seen:
                 hist.push(None)
+        seen_t: set[str] = set()
+        for label, celsius in gpu_temp_rows or []:
+            self.gpu_temp[label].push(celsius)
+            seen_t.add(label)
+        for label, hist in self.gpu_temp.items():
+            if label not in seen_t:
+                hist.push(None)
+
+    def has_temp_data(self) -> bool:
+        """True when any CPU/GPU temperature sample has ever been collected."""
+        if any(v is not None for v in self.cpu_temp.values()):
+            return True
+        return any(
+            any(v is not None for v in hist.values())
+            for hist in self.gpu_temp.values()
+        )
 
 
 class ProcessHistory:
