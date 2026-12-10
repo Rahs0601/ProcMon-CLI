@@ -1,0 +1,29 @@
+[package]
+name = "procmon-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight in-memory CLI and TUI process monitor in Rust"
+readme = "../README.md"
+
+[[bin]]
+name = "procmon-rs"
+path = "src/main.rs"
+
+[lib]
+name = "procmon_rs"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+plist = "1"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+sysinfo = "0.33"
+toml = "0.8"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"

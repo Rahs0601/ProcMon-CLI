@@ -12,3 +12,6 @@ wheels/
 # Environment variables
 .env
 data/
+
+# Rust build artifacts
+rust/target/

@@ -106,3 +106,13 @@ high = 80.0
 - On Apple Silicon, GPU temp/fan/power need `sudo powermetrics`; utilization,
   renderer/tiler % work without sudo via `ioreg`.
 - `pynvml` is installed only on non-macOS platforms (see `pyproject.toml`).
+
+## Rust Version (Side-by-Side)
+
+The Rust implementation lives under `rust/` and builds `procmon-rs`. Both versions share `~/.config/procmon/config.toml` and run side by side without conflicts.
+
+1. Run `brew install rust` to install the Rust toolchain on macOS.
+2. Run `cargo build --manifest-path rust/Cargo.toml --release` to build the binary.
+3. Run `./rust/target/release/procmon-rs doctor` to verify platform and GPU detection.
+4. Run `./rust/target/release/procmon-rs live` to open the interactive process monitor.
+5. Read [Migration.md](docs/Migration.md) and [Tasks.md](docs/Tasks.md) for architecture details and validation results.
